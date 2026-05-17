@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo, memo } from "react";
 import "./QueueDashboard.css";
-import { supabase } from "../../../../shared/api/supabaseClient";
+import { apiClient } from "../../../../shared/api/apiClient";
 import { sortByPriority } from "../../../../shared/utils/priorityUtils";
 
 interface DashboardTicket {
@@ -20,11 +20,11 @@ interface DashboardTicket {
     valeur: number;
     couleur: string;
     nom: string;
-  } | any;
+  } | null;
 }
 
 interface QueueDashboardProps {
-  userAgenceId: string | null;
+  slug?: string;
 }
 
 let speechUnlocked = false;
@@ -79,27 +79,22 @@ function announceTicket(
   lastAnnouncementKey = currentKey;
 
   const speak = () => {
-    // On récupère les voix à l'intérieur de speak pour avoir la liste à jour
     const voices = window.speechSynthesis.getVoices();
 
-    // Recherche de la voix Google en français d'abord
     let selectedVoice = voices.find(
       (v) =>
         v.name.includes("Google") &&
         (v.lang === "fr-FR" || v.lang.startsWith("fr")),
     );
 
-    // Fallback: Si pas de voix Google, on cherche n'importe quelle voix française
     if (!selectedVoice) {
       selectedVoice = voices.find((v) => v.lang === "fr-FR" || v.lang.startsWith("fr"));
     }
 
-    // Fallback: Si toujours rien, on prend la première voix disponible
     if (!selectedVoice && voices.length > 0) {
       selectedVoice = voices[0];
     }
 
-    // Si les voix ne sont pas encore chargées, on attend
     if (!selectedVoice && voices.length === 0) {
       console.warn("Voix non prêtes, nouvel essai dans 500ms...");
       setTimeout(speak, 500);
@@ -123,7 +118,6 @@ function announceTicket(
     }, 100);
   };
 
-  // Logique de déclenchement
   if (window.speechSynthesis.getVoices().length === 0) {
     window.speechSynthesis.onvoiceschanged = () => {
       speak();
@@ -161,21 +155,18 @@ const YouTubePlayer: React.FC = memo(() => {
   );
 });
 
-export const QueueDashboard: React.FC<QueueDashboardProps> = ({
-  userAgenceId,
-}) => {
-  const agenceId = userAgenceId;
+import { useTheme } from "../../../../shared/context/ThemeContext";
 
+export const QueueDashboard: React.FC<QueueDashboardProps> = ({ slug }) => {
   const [tickets, setTickets] = useState<DashboardTicket[]>([]);
   const [popupTicket, setPopupTicket] = useState<DashboardTicket | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [guichetAppellations, setGuichetAppellations] = useState<
-    Record<string, string>
-  >({});
+  const [guichetAppellations, setGuichetAppellations] = useState<Record<string, string>>({});
+  
   const appellationsRef = useRef<Record<string, string>>({});
-
+  const announcedTicketsRef = useRef<Set<string>>(new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
-
+  const { applyColorsLocally } = useTheme();
 
   useEffect(() => {
     if (window.speechSynthesis) {
@@ -205,54 +196,12 @@ export const QueueDashboard: React.FC<QueueDashboardProps> = ({
   };
 
   useEffect(() => {
-    if (!agenceId) return;
-
-    const fetchTodayTickets = async () => {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-
-      const { data, error } = await supabase
-        .from("ticket")
-        .select(
-          "id, numero_ticket, status, nom_guichet, agence_id, service_id, user_id, niveau, date_debut, date_fin, created_at, priority_id, priority(valeur, couleur, nom)",
-        )
-        .eq("agence_id", agenceId)
-        .gte("created_at", today.toISOString())
-        .order("created_at", { ascending: true });
-
-      if (data && !error) {
-        const transformedData = (data as any[]).map(t => ({
-          ...t,
-          priority: Array.isArray(t.priority) ? t.priority[0] : t.priority
-        }));
-        setTickets(transformedData as DashboardTicket[]);
-      }
-    };
-
-    const fetchAppellations = async () => {
-      const { data } = await supabase
-        .from("guichet")
-        .select("nom_guichet, appellation")
-        .eq("agence_id", agenceId);
-
-      if (data) {
-        const mapping: Record<string, string> = {};
-        data.forEach((item) => {
-          if (item.appellation) mapping[item.nom_guichet] = item.appellation;
-        });
-        setGuichetAppellations(mapping);
-        appellationsRef.current = mapping;
-      }
-    };
-
-    fetchAppellations();
-    fetchTodayTickets();
+    if (!slug) return;
 
     const showAndAnnounceTicket = (ticket: DashboardTicket) => {
       setPopupTicket(ticket);
       setTimeout(() => setPopupTicket(null), 5000);
 
-      // Delay speech slightly to let the popup appear
       setTimeout(() => {
         announceTicket(
           ticket.numero_ticket,
@@ -262,66 +211,77 @@ export const QueueDashboard: React.FC<QueueDashboardProps> = ({
       }, 300);
     };
 
-    const channel = supabase
-      .channel("public_dashboard_tickets")
-      .on("broadcast", { event: "rappel_ticket" }, (payload) => {
-        const { ticket } = payload.payload;
-        if (ticket.agence_id && ticket.agence_id !== agenceId) return;
-        showAndAnnounceTicket(ticket);
-      })
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "ticket" },
-        (payload) => {
-          const newTicket = payload.new as DashboardTicket;
-          if (newTicket.agence_id && newTicket.agence_id !== agenceId) return;
+    const fetchDashboardData = async () => {
+      try {
+        const response = await apiClient.get(`/public/ecran/data/${slug}`);
+        if (response.guichetAppellations) {
+          setGuichetAppellations(response.guichetAppellations);
+          appellationsRef.current = response.guichetAppellations;
+        }
+        
+        if (response.theme) {
+          applyColorsLocally({
+            primaryColor: response.theme.primary_color || "#8b5cf6",
+            secondaryColor: response.theme.secondary_color || "#d4145a"
+          });
+        }
 
-          if (payload.eventType === "INSERT") {
-            setTickets((prev) => [...prev, newTicket]);
-          } else if (payload.eventType === "UPDATE") {
-            // Update the tickets list
-            setTickets((prev) => {
-              const ticketIndex = prev.findIndex((t) => t.id === newTicket.id);
-              if (ticketIndex === -1) return prev;
-              const newTickets = [...prev];
-              newTickets[ticketIndex] = { ...prev[ticketIndex], ...newTicket };
-              return newTickets;
-            });
+        if (response.tickets) {
+          const freshTickets: DashboardTicket[] = response.tickets;
+          setTickets(freshTickets);
 
-            // Trigger announcement if status becomes "called"
-            if (newTicket.status === "called") {
-              // We use payload.new directly but with potential fields from current set if missing
-              // However, since we want the latest info, we can wait a bit or use a ref.
-              // For simplicity and since AgentTicketManager sends full info, we just use newTicket here.
-              showAndAnnounceTicket(newTicket);
+          // Detect new called tickets and rappels
+          freshTickets.forEach((t: any) => {
+            if (t.status === "called") {
+              const signature = `${t.id}_${t.updated_at || t.updatedAt || ''}`;
+              if (!announcedTicketsRef.current.has(signature)) {
+                announcedTicketsRef.current.add(signature);
+                showAndAnnounceTicket(t);
+              }
             }
-          }
-        },
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
+          });
+        }
+      } catch (err) {
+        console.error("Erreur polling écran:", err);
+      }
     };
-  }, [agenceId]);
+
+    // Appel initial
+    fetchDashboardData();
+
+    // Polling toutes les 5 secondes
+    const intervalId = setInterval(fetchDashboardData, 5000);
+
+    return () => clearInterval(intervalId);
+  }, [slug]);
 
   const waitingTickets = useMemo(
     () => sortByPriority(tickets.filter((t) => t.status === "waiting") as any),
     [tickets],
   );
-  const calledTickets = useMemo(
-    () => tickets.filter((t) => t.status === "called"),
-    [tickets],
-  );
-  const doneTickets = useMemo(() => {
-    return tickets
-      .filter((t) => t.status === "done")
-      .sort(
-        (a, b) =>
-          new Date(b.date_fin || b.created_at).getTime() -
-          new Date(a.date_fin || a.created_at).getTime(),
-      )
-      .slice(0, 10);
+  const MAX_SIDEBAR = 10;
+
+  // Liste combinée : triée par created_at pour rester stable entre chaque poll
+  const sidebarTickets = useMemo(() => {
+    const called = tickets
+      .filter((t) => t.status === "called")
+      .sort((a: any, b: any) =>
+        new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+
+    const remainingSlots = MAX_SIDEBAR - called.length;
+
+    const done = remainingSlots > 0
+      ? tickets
+          .filter((t) => t.status === "done")
+          .sort((a: any, b: any) =>
+            new Date(b.date_fin || b.created_at).getTime() -
+            new Date(a.date_fin || a.created_at).getTime()
+          )
+          .slice(0, remainingSlots)
+      : [];
+
+    return [...called, ...done];
   }, [tickets]);
 
   const getGuichetNumber = (nomGuichet: string | null): string => {
@@ -331,23 +291,9 @@ export const QueueDashboard: React.FC<QueueDashboardProps> = ({
     return match[1].padStart(2, "0");
   };
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || waitingTickets.length <= 5) return;
-    let animationId: number;
-    let scrollPos = 0;
-    const speed = 0.5;
-    const animate = () => {
-      scrollPos += speed;
-      if (scrollPos >= el.scrollHeight - el.clientHeight) scrollPos = 0;
-      el.scrollTop = scrollPos;
-      animationId = requestAnimationFrame(animate);
-    };
-    animationId = requestAnimationFrame(animate);
-    return () => cancelAnimationFrame(animationId);
-  }, [waitingTickets.length]);
+  // Le défilement automatique a été désactivé à votre demande
 
-  if (!agenceId) {
+  if (!slug) {
     return (
       <div
         className="dashboard-container"
@@ -440,34 +386,23 @@ export const QueueDashboard: React.FC<QueueDashboardProps> = ({
             <span>GUICHET</span>
           </div>
           <div className="queue-scroll-area" ref={scrollRef}>
-            {calledTickets.map((item) => (
-              <div key={item.id} className="queue-row active-row">
-                <span className="queue-ticket">{item.numero_ticket}</span>
-                <div className="queue-counter-circle">
-                  {getGuichetNumber(item.nom_guichet)}
-                </div>
-              </div>
-            ))}
-
-            {doneTickets.map((item) => (
+            {sidebarTickets.map((item) => (
               <div
                 key={item.id}
-                className="queue-row"
-                style={{ opacity: 0.45 }}
+                className={`queue-row ${item.status === "called" ? "active-row" : ""}`}
+                style={item.status === "done" ? { opacity: 0.45 } : {}}
               >
                 <span className="queue-ticket">{item.numero_ticket}</span>
                 <div
                   className="queue-counter-circle"
-                  style={{ backgroundColor: "rgba(255,255,255,0.15)" }}
+                  style={item.status === "done" ? { backgroundColor: "rgba(255,255,255,0.15)" } : {}}
                 >
                   {getGuichetNumber(item.nom_guichet)}
                 </div>
               </div>
             ))}
-            {calledTickets.length === 0 && doneTickets.length === 0 && (
-              <div
-                style={{ textAlign: "center", padding: "2rem", opacity: 0.6 }}
-              >
+            {sidebarTickets.length === 0 && (
+              <div style={{ textAlign: "center", padding: "2rem", opacity: 0.6 }}>
                 Aucun ticket pour le moment
               </div>
             )}
